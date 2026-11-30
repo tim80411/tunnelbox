@@ -1,8 +1,23 @@
 name: Notify Homebrew Tap
 
+# When a release is published, ask tim80411/homebrew-tap to bump
+# Casks/tunnelbox.rb. A deploy key can only do git operations (it cannot send a
+# repository_dispatch), so the handoff is a branch push: this job pushes
+# bump/tunnelbox-<tag> to the tap, the tap's update-tunnelbox.yml runs on that
+# push, updates the cask on main and deletes the branch. This job then waits
+# for the cask on the tap's main to show the new version, so the run cannot go
+# green when the cask was not actually updated.
+
 on:
   release:
     types: [published]
+  # Run the handoff by hand for an existing release.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'TunnelBox version of an existing release (e.g., v2.0.1 or 2.0.1)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -10,11 +25,71 @@ permissions:
 jobs:
   notify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Dispatch tap update
-        uses: peter-evans/repository-dispatch@v3
+      - name: Resolve version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -e
+          if [ "$EVENT_NAME" = "release" ]; then
+            RAW="$RELEASE_TAG"
+          else
+            RAW="$INPUT_VERSION"
+          fi
+          VERSION="${RAW#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # %q keeps the value on one line so it cannot inject workflow commands
+            echo "::error::Invalid version $(printf '%q' "$RAW") (event: ${EVENT_NAME}); expected X.Y.Z, optionally prefixed with v"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Handing off TunnelBox v${VERSION} to the tap"
+
+      - name: Checkout homebrew-tap
+        uses: actions/checkout@v4
         with:
-          token: ${{ secrets.HOMEBREW_TAP_PAT }}
           repository: tim80411/homebrew-tap
-          event-type: update-tunnelbox
-          client-payload: '{"version": "${{ github.event.release.tag_name }}"}'
+          # Deploy key with write access to the tap only. It is git-only, so the
+          # handoff is a branch push rather than a repository_dispatch.
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+
+      - name: Push the bump branch to the tap
+        working-directory: tap
+        env:
+          BRANCH: bump/tunnelbox-${{ steps.version.outputs.tag }}
+        run: |
+          set -e
+          # A leftover branch at the same commit would make the push a no-op and
+          # no workflow would start, so remove it first.
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            echo "Removing leftover ${BRANCH}"
+            git push origin --delete "$BRANCH"
+          fi
+          git push origin "HEAD:refs/heads/${BRANCH}"
+          echo "pushed ${BRANCH}; the tap's update-tunnelbox.yml updates the cask on main and deletes the branch"
+
+      - name: Wait for the cask update on the tap's main
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -u
+          for i in $(seq 1 40); do
+            git -C tap fetch -q origin main
+            if git -C tap show FETCH_HEAD:Casks/tunnelbox.rb | grep -Fq "version \"${VERSION}\""; then
+              echo "OK homebrew-tap main has version \"${VERSION}\""
+              exit 0
+            fi
+            echo "  attempt ${i}/40: homebrew-tap main does not have version \"${VERSION}\" yet (waiting 15s)"
+            sleep 15
+          done
+          echo "::error::Casks/tunnelbox.rb on tim80411/homebrew-tap main was not updated to ${VERSION} after 10 min."
+          echo "Check the tap's 'Update TunnelBox Cask' run. To update the cask by hand:"
+          echo "  gh workflow run update-tunnelbox.yml --repo tim80411/homebrew-tap -f version=${TAG}"
+          exit 1
